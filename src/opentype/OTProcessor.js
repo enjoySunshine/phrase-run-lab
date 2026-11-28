@@ -3,7 +3,72 @@ import * as Script from '../layout/Script';
 
 const DEFAULT_SCRIPTS = ['DFLT', 'dflt', 'latn'];
 
+// Caches for decoded OpenType layout structures. Restructure decodes each
+// table object once per font and keeps it alive on the font, so keying by
+// object identity is safe and the caches stay valid across layout runs.
+const coverageCache = new WeakMap(); // Coverage -> Map<glyph, coverage index>
+const classDefCache = new WeakMap(); // ClassDef -> Map<glyph, class id>
+const triggerMapCache = new WeakMap(); // Lookup -> Map<glyph, subtable[]> | null
+
+function getCoverageMap(coverage) {
+  let map = coverageCache.get(coverage);
+  if (map === undefined) {
+    map = new Map();
+    switch (coverage.version) {
+      case 1: {
+        let glyphs = coverage.glyphs;
+        for (let i = 0; i < glyphs.length; i++) {
+          // Keep the first occurrence, like Array#indexOf.
+          if (!map.has(glyphs[i])) {
+            map.set(glyphs[i], i);
+          }
+        }
+        break;
+      }
+
+      case 2: {
+        for (let range of coverage.rangeRecords) {
+          for (let glyph = range.start; glyph <= range.end; glyph++) {
+            // Keep the first matching range, like the linear scan.
+            if (!map.has(glyph)) {
+              map.set(glyph, range.startCoverageIndex + glyph - range.start);
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    coverageCache.set(coverage, map);
+  }
+
+  return map;
+}
+
+function getClassDefMap(classDef) {
+  let map = classDefCache.get(classDef);
+  if (map === undefined) {
+    map = new Map();
+    for (let range of classDef.classRangeRecord) {
+      for (let glyph = range.start; glyph <= range.end; glyph++) {
+        // Keep the first matching range, like the linear scan.
+        if (!map.has(glyph)) {
+          map.set(glyph, range.class);
+        }
+      }
+    }
+
+    classDefCache.set(classDef, map);
+  }
+
+  return map;
+}
+
 export default class OTProcessor {
+  // Whether applyLookup may change the set of glyph ids in the run. GPOS
+  // only adjusts positions, so its passes never invalidate the buffer digest.
+  mutatesGlyphs = true;
+
   constructor(font, table) {
     this.font = font;
     this.table = table;
@@ -16,6 +81,7 @@ export default class OTProcessor {
 
     this.features = {};
     this.lookups = {};
+    this._lookupsForFeaturesCache = new Map();
 
     // Setup variation substitutions. FeatureVariations apply at the font's
     // current location, defaulting to the normalized origin (all-zero coords)
@@ -112,6 +178,7 @@ export default class OTProcessor {
     // Build a feature lookup table
     if (changed) {
       this.features = {};
+      this._lookupsForFeaturesCache.clear();
       if (this.language) {
         for (let featureIndex of this.language.featureIndexes) {
           let record = this.table.featureList[featureIndex];
@@ -126,6 +193,13 @@ export default class OTProcessor {
   }
 
   lookupsForFeatures(userFeatures = [], exclude) {
+    let cacheable = !exclude;
+    let cacheKey = cacheable ? userFeatures.join(',') : null;
+    let cached = cacheable && this._lookupsForFeaturesCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
     let lookups = [];
     for (let tag of userFeatures) {
       let feature = this.features[tag];
@@ -147,6 +221,10 @@ export default class OTProcessor {
     }
 
     lookups.sort((a, b) => a.index - b.index);
+    if (cacheable) {
+      this._lookupsForFeaturesCache.set(cacheKey, lookups);
+    }
+
     return lookups;
   }
 
@@ -208,8 +286,47 @@ export default class OTProcessor {
     this.positions = positions;
     this.glyphIterator = new GlyphIterator(glyphs);
 
+    // Set of glyph ids currently in the run, used to skip lookups whose
+    // trigger coverage none of the glyphs can match. Rebuilt lazily after
+    // any pass that applied a substitution.
+    let bufferIds = null;
+    let bufferIdsDirty = true;
+
     for (let { feature, lookup } of lookups) {
       this.currentFeature = feature;
+
+      let triggerMap = this.getTriggerMap(lookup);
+      if (triggerMap) {
+        if (bufferIdsDirty) {
+          bufferIds = new Set();
+          for (let glyph of glyphs) {
+            bufferIds.add(glyph.id);
+          }
+          bufferIdsDirty = false;
+        }
+
+        // Skip the whole pass if no glyph in the run can trigger this lookup.
+        let mayTrigger = false;
+        if (bufferIds.size <= triggerMap.size) {
+          for (let id of bufferIds) {
+            if (triggerMap.has(id)) {
+              mayTrigger = true;
+              break;
+            }
+          }
+        } else {
+          for (let id of triggerMap.keys()) {
+            if (bufferIds.has(id)) {
+              mayTrigger = true;
+              break;
+            }
+          }
+        }
+
+        if (!mayTrigger) {
+          continue;
+        }
+      }
 
       let direction = this.isReverseLookup(lookup) ? -1 : 1;
       let startIndex = direction === -1 ? glyphs.length - 1 : 0;
@@ -220,20 +337,104 @@ export default class OTProcessor {
         this.getMarkFilteringSet(lookup),
       );
 
-      while (
-        this.glyphIterator.index >= 0 &&
-        this.glyphIterator.index < glyphs.length
-      ) {
-        if (feature in this.glyphIterator.cur.features) {
-          for (let table of lookup.subTables) {
-            if (this.applyLookup(lookup.lookupType, table)) {
-              break;
+      let applied = false;
+      if (this.glyphIterator.simple) {
+        // Fast path: no glyph is ever skipped, so stepping through the run
+        // is plain indexing and the iterator only needs its index updated.
+        let iterator = this.glyphIterator;
+        let i = startIndex;
+        while (i >= 0 && i < glyphs.length) {
+          iterator.index = i;
+          let glyph = glyphs[i];
+          let subTables = triggerMap
+            ? triggerMap.get(glyph.id)
+            : lookup.subTables;
+          if (subTables && feature in glyph.features) {
+            for (let table of subTables) {
+              if (this.applyLookup(lookup.lookupType, table)) {
+                applied = true;
+                break;
+              }
             }
           }
+
+          // A lookup may have moved the cursor (e.g. past glyphs it
+          // inserted); continue from wherever it left it.
+          i = iterator.index + direction;
         }
-        this.glyphIterator.move(direction);
+      } else {
+        while (
+          this.glyphIterator.index >= 0 &&
+          this.glyphIterator.index < glyphs.length
+        ) {
+          let cur = this.glyphIterator.cur;
+          let subTables = triggerMap
+            ? triggerMap.get(cur.id)
+            : lookup.subTables;
+          if (subTables && feature in cur.features) {
+            for (let table of subTables) {
+              if (this.applyLookup(lookup.lookupType, table)) {
+                applied = true;
+                break;
+              }
+            }
+          }
+          this.glyphIterator.move(direction);
+        }
+      }
+
+      if (applied && this.mutatesGlyphs) {
+        bufferIdsDirty = true;
       }
     }
+  }
+
+  // Map each glyph that can trigger one of this lookup's subtables to the
+  // subtables it may match, in lookup order. Every subtable type is gated on
+  // the current glyph appearing in a coverage (the first input coverage for
+  // contextual types), so glyphs outside the trigger map can never match and
+  // subtables outside the glyph's list always fail immediately. Returns null
+  // when the lookup's structure isn't recognized, disabling the optimization.
+  getTriggerMap(lookup) {
+    let cached = triggerMapCache.get(lookup);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let map = null;
+    let subTables = lookup.subTables;
+    if (subTables) {
+      map = new Map();
+      for (let subtable of subTables) {
+        let coverage = this.subtableTriggerCoverage(
+          lookup.lookupType,
+          subtable,
+        );
+        if (!coverage) {
+          map = null;
+          break;
+        }
+
+        for (let glyph of getCoverageMap(coverage).keys()) {
+          let list = map.get(glyph);
+          if (list) {
+            list.push(subtable);
+          } else {
+            map.set(glyph, [subtable]);
+          }
+        }
+      }
+    }
+
+    triggerMapCache.set(lookup, map);
+    return map;
+  }
+
+  // The coverage that gates whether a subtable can match at the current
+  // glyph. Implemented by subclasses for the lookup types they support;
+  // returns undefined for unrecognized structures.
+  subtableTriggerCoverage(lookupType, subtable) {
+    return undefined;
   }
 
   // Return whether a subtable matched. On success, leave glyphIterator immediately
@@ -320,29 +521,22 @@ export default class OTProcessor {
       glyph = this.glyphIterator.cur.id;
     }
 
-    switch (coverage.version) {
-      case 1:
-        return coverage.glyphs.indexOf(glyph);
-
-      case 2:
-        for (let range of coverage.rangeRecords) {
-          if (range.start <= glyph && glyph <= range.end) {
-            return range.startCoverageIndex + glyph - range.start;
-          }
-        }
-
-        break;
-    }
-
-    return -1;
+    return getCoverageMap(coverage).get(glyph) ?? -1;
   }
 
-  match(sequenceIndex, sequence, fn, matched) {
+  match(sequenceIndex, sequence, fn, matched, reverse = false) {
     let pos = this.glyphIterator.index;
     let glyph = this.glyphIterator.increment(sequenceIndex);
     let idx = 0;
+    let length = sequence.length;
 
-    while (idx < sequence.length && glyph && fn(sequence[idx], glyph)) {
+    // Backtrack sequences are stored in reverse order per the OpenType
+    // spec; iterate them backwards instead of copying the array.
+    while (
+      idx < length &&
+      glyph &&
+      fn(sequence[reverse ? length - 1 - idx : idx], glyph)
+    ) {
       if (matched) {
         matched.push(this.glyphIterator.index);
       }
@@ -352,18 +546,20 @@ export default class OTProcessor {
     }
 
     this.glyphIterator.index = pos;
-    if (idx < sequence.length) {
+    if (idx < length) {
       return false;
     }
 
     return matched || true;
   }
 
-  sequenceMatches(sequenceIndex, sequence) {
+  sequenceMatches(sequenceIndex, sequence, reverse = false) {
     return this.match(
       sequenceIndex,
       sequence,
       (component, glyph) => component === glyph.id,
+      null,
+      reverse,
     );
   }
 
@@ -383,11 +579,13 @@ export default class OTProcessor {
     );
   }
 
-  coverageSequenceMatches(sequenceIndex, sequence) {
+  coverageSequenceMatches(sequenceIndex, sequence, reverse = false) {
     return this.match(
       sequenceIndex,
       sequence,
       (coverage, glyph) => this.coverageIndex(coverage, glyph.id) >= 0,
+      null,
+      reverse,
     );
   }
 
@@ -402,23 +600,19 @@ export default class OTProcessor {
         break;
 
       case 2:
-        for (let range of classDef.classRangeRecord) {
-          if (range.start <= glyph && glyph <= range.end) {
-            return range.class;
-          }
-        }
-
-        break;
+        return getClassDefMap(classDef).get(glyph) ?? 0;
     }
 
     return 0;
   }
 
-  classSequenceMatches(sequenceIndex, sequence, classDef) {
+  classSequenceMatches(sequenceIndex, sequence, classDef, reverse = false) {
     return this.match(
       sequenceIndex,
       sequence,
       (classID, glyph) => classID === this.getClassID(glyph.id, classDef),
+      null,
+      reverse,
     );
   }
 
@@ -481,12 +675,13 @@ export default class OTProcessor {
 
         let set = table.chainRuleSets[index];
         for (let rule of set) {
-          // Backtrack is stored in reverse order per OpenType spec, so reverse
-          // it before matching forward from the start position.
+          // Backtrack is stored in reverse order per OpenType spec, so
+          // match it backwards from the start position.
           if (
             this.sequenceMatches(
               -rule.backtrack.length,
-              [...rule.backtrack].reverse(),
+              rule.backtrack,
+              true,
             ) &&
             this.sequenceMatches(1, rule.input) &&
             this.sequenceMatches(1 + rule.input.length, rule.lookahead)
@@ -516,8 +711,9 @@ export default class OTProcessor {
           if (
             this.classSequenceMatches(
               -rule.backtrack.length,
-              [...rule.backtrack].reverse(),
+              rule.backtrack,
               table.backtrackClassDef,
+              true,
             ) &&
             this.classSequenceMatches(1, rule.input, table.inputClassDef) &&
             this.classSequenceMatches(
@@ -540,7 +736,8 @@ export default class OTProcessor {
         if (
           this.coverageSequenceMatches(
             -table.backtrackGlyphCount,
-            [...table.backtrackCoverage].reverse(),
+            table.backtrackCoverage,
+            true,
           ) &&
           this.coverageSequenceMatches(0, table.inputCoverage) &&
           this.coverageSequenceMatches(

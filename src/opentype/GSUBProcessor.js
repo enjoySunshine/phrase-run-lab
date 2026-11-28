@@ -21,6 +21,35 @@ export default class GSUBProcessor extends OTProcessor {
     return lookup.lookupType === 8;
   }
 
+  subtableTriggerCoverage(lookupType, subtable) {
+    switch (lookupType) {
+      case 1: // Single Substitution
+      case 2: // Multiple Substitution
+      case 3: // Alternate Substitution
+      case 4: // Ligature Substitution
+      case 8: // Reverse Chaining Contextual Single Substitution
+        return subtable.coverage;
+
+      case 5: // Contextual Substitution
+        return subtable.version === 3
+          ? subtable.coverages[0]
+          : subtable.coverage;
+
+      case 6: // Chaining Contextual Substitution
+        return subtable.version === 3
+          ? subtable.inputCoverage[0]
+          : subtable.coverage;
+
+      case 7: // Extension Substitution
+        return this.subtableTriggerCoverage(
+          subtable.lookupType,
+          subtable.extension,
+        );
+    }
+
+    return undefined;
+  }
+
   applyLookup(lookupType, table) {
     switch (lookupType) {
       case 1: {

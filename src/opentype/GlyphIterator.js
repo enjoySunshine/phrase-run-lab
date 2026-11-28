@@ -10,6 +10,14 @@ export default class GlyphIterator {
     this.markAttachmentType = options.markAttachmentType || 0;
     this.markFilteringSet = markFilteringSet;
     this.index = index;
+    // When no ignore flags, mark attachment type, or mark filtering set are
+    // in effect, no glyph is ever skipped, so movement is plain indexing.
+    this.simple =
+      !this.flags.ignoreMarks &&
+      !this.flags.ignoreBaseGlyphs &&
+      !this.flags.ignoreLigatures &&
+      !this.flags.useMarkFilteringSet &&
+      !this.markAttachmentType;
   }
 
   get cur() {
@@ -17,6 +25,10 @@ export default class GlyphIterator {
   }
 
   shouldIgnore(glyph) {
+    if (this.simple) {
+      return false;
+    }
+
     // useMarkFilteringSet (lookup flag 0x10) overrides ignoreMarks and
     // markAttachmentType for marks: a mark is considered only if it is in
     // the filtering set, otherwise it is skipped.
@@ -35,6 +47,14 @@ export default class GlyphIterator {
 
   move(dir) {
     this.index += dir;
+    if (this.simple) {
+      if (0 > this.index || this.index >= this.glyphs.length) {
+        return null;
+      }
+
+      return this.glyphs[this.index];
+    }
+
     while (
       0 <= this.index &&
       this.index < this.glyphs.length &&

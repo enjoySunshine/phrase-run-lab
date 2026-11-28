@@ -1,6 +1,43 @@
 import OTProcessor from './OTProcessor';
 
 export default class GPOSProcessor extends OTProcessor {
+  // GPOS only adjusts positions; it never changes the glyphs in the run.
+  mutatesGlyphs = false;
+
+  subtableTriggerCoverage(lookupType, subtable) {
+    switch (lookupType) {
+      case 1: // Single Adjustment
+      case 2: // Pair Adjustment
+      case 3: // Cursive Attachment
+        return subtable.coverage;
+
+      case 4: // Mark to Base Attachment
+      case 5: // Mark to Ligature Attachment
+        return subtable.markCoverage;
+
+      case 6: // Mark to Mark Attachment
+        return subtable.mark1Coverage;
+
+      case 7: // Contextual Positioning
+        return subtable.version === 3
+          ? subtable.coverages[0]
+          : subtable.coverage;
+
+      case 8: // Chaining Contextual Positioning
+        return subtable.version === 3
+          ? subtable.inputCoverage[0]
+          : subtable.coverage;
+
+      case 9: // Extension Positioning
+        return this.subtableTriggerCoverage(
+          subtable.lookupType,
+          subtable.extension,
+        );
+    }
+
+    return undefined;
+  }
+
   applyPositionValue(sequenceIndex, value) {
     let position = this.positions[this.glyphIterator.peekIndex(sequenceIndex)];
     if (value.xAdvance != null) {
